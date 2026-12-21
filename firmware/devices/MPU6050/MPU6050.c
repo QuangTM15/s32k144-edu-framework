@@ -20,6 +20,8 @@
 #define MPU6050_REG_WHO_AM_I (0x75U)
 #define MPU6050_WHO_AM_I_VALUE (0x68U)
 #define MPU6050_WHO_AM_I_COMPATIBLE (0x70U)
+/* Experimental compatibility: validated register access on the 0x74 lot. */
+#define MPU6050_WHO_AM_I_COMPATIBLE_2 (0x74U)
 #define MPU6050_MEASUREMENT_SIZE (14U)
 #define MPU6050_ACCEL_SCALE_2_G (16384.0f)
 #define MPU6050_ACCEL_SCALE_4_G (8192.0f)
@@ -29,6 +31,7 @@
 #define MPU6050_GYRO_SCALE_500_DEG (65.5f)
 #define MPU6050_GYRO_SCALE_1000_DEG (32.8f)
 #define MPU6050_GYRO_SCALE_2000_DEG (16.4f)
+/* Original MPU6050 conversion; not verified for compatible IDs. */
 #define MPU6050_TEMP_SCALE (340.0f)
 #define MPU6050_TEMP_OFFSET (36.53f)
 #define MPU6050_WAKEUP_DELAY_MS (50U)
@@ -126,15 +129,8 @@ static bool MPU6050_IsGyroRangeValid(MPU6050_GyroRange_t range)
  */
 static bool MPU6050_WriteRegister(uint8_t address, uint8_t reg, uint8_t data)
 {
-    bool bSuccess = false;
-    Wire_beginTransmission(address);
-    (void)Wire_write(reg);
-    (void)Wire_write(data);
-    if (WIRE_STATUS_OK == Wire_endTransmission())
-    {
-        bSuccess = true;
-    }
-    return bSuccess;
+    const uint8_t tx[2] = {reg, data};
+    return (WIRE_STATUS_OK == Wire_transferBlocking(address, tx, 2U, NULL, 0U));
 }
 /**
  * @brief Read consecutive MPU6050 registers.
@@ -277,7 +273,8 @@ bool MPU6050_begin(MPU6050_t *mpu, uint8_t address)
                         1U))
         {
             if ((MPU6050_WHO_AM_I_VALUE == whoAmI) ||
-                (MPU6050_WHO_AM_I_COMPATIBLE == whoAmI))
+                (MPU6050_WHO_AM_I_COMPATIBLE == whoAmI) ||
+                (MPU6050_WHO_AM_I_COMPATIBLE_2 == whoAmI))
             {
                 bSuccess = MPU6050_WriteRegister(
                     mpu->i2cAddress,
@@ -553,9 +550,12 @@ bool MPU_Begin(void)
      * do not need to call Wire_begin().
      */
     Wire_begin();
-    bSuccess = MPU6050_begin(
-        &g_mpuDefault,
-        MPU6050_ADDRESS_DEFAULT);
+    if (WIRE_STATUS_OK == Wire_getStatus())
+    {
+        bSuccess = MPU6050_begin(
+            &g_mpuDefault,
+            MPU6050_ADDRESS_DEFAULT);
+    }
     if (true == bSuccess)
     {
         g_mpuInitialized = true;

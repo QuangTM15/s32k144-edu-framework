@@ -2,6 +2,7 @@
 #include "lpi2c.h"
 #include "irq.h"
 #include "board_pins.h"
+#include "time.h"
 #include <stddef.h>
 
 /**
@@ -239,7 +240,16 @@ void Wire_begin(void)
 
     if ((0U != s_u8WireInitialized) && (WIRE_ROLE_MASTER == s_WireRole))
     {
-        /* Idempotent: never reset an initialized master or its buffers. */
+        /* Idempotent, but report current availability, not a stale error. */
+        if ((0U != Wire_IsMasterUnavailable()) || (0U != s_u8WireTxOpen))
+        {
+            s_WireStatus = WIRE_STATUS_BUSY;
+        }
+        else
+        {
+            s_u8WireLastAsync = 0U;
+            s_WireStatus = WIRE_STATUS_OK;
+        }
     }
     else if (0U != Wire_IsAsyncActive())
     {
@@ -379,6 +389,142 @@ void Wire_setClock(uint32_t frequency)
 }
 
 /* ============================================================
+ * Explicit single-master bus recovery
+ * ============================================================ */
+
+#define WIRE_RECOVERY_SDA_MASK (1UL << BOARD_I2C0_SDA_PIN)
+#define WIRE_RECOVERY_SCL_MASK (1UL << BOARD_I2C0_SCL_PIN)
+
+/* Release a line (input) or pull it low (output with latch = 0).
+ * Never configure a push-pull HIGH output on I2C.
+ */
+static void Wire_RecoveryRelease(uint32_t mask)
+{
+    IP_PTA->PDDR &= ~mask;
+}
+
+static void Wire_RecoveryLow(uint32_t mask)
+{
+    IP_PTA->PCOR = mask;
+    IP_PTA->PDDR |= mask;
+}
+
+static bool Wire_RecoveryWaitHigh(uint32_t mask)
+{
+    uint32_t attempt;
+    for (attempt = 0U; attempt < 5U; attempt++)
+    {
+        if ((IP_PTA->PDIR & mask) == mask)
+        {
+            return true;
+        }
+        delay(1U);
+    }
+    return ((IP_PTA->PDIR & mask) == mask);
+}
+
+static bool Wire_ClearBus(void)
+{
+    const uint32_t lines = WIRE_RECOVERY_SDA_MASK | WIRE_RECOVERY_SCL_MASK;
+    uint32_t pulse;
+
+    Wire_RecoveryRelease(lines);
+    BOARD_I2C0_SDA_PORT->PCR[BOARD_I2C0_SDA_PIN] =
+        PORT_PCR_MUX(1U) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    BOARD_I2C0_SCL_PORT->PCR[BOARD_I2C0_SCL_PIN] =
+        PORT_PCR_MUX(1U) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    delay(1U);
+
+    if (false == Wire_RecoveryWaitHigh(WIRE_RECOVERY_SCL_MASK))
+    {
+        return false;
+    }
+    if (0U != (IP_PTA->PDIR & WIRE_RECOVERY_SDA_MASK))
+    {
+        return true; /* Already idle: no unnecessary clock pulses. */
+    }
+
+    for (pulse = 0U; pulse < 9U; pulse++)
+    {
+        Wire_RecoveryLow(WIRE_RECOVERY_SCL_MASK);
+        delay(1U);
+        Wire_RecoveryRelease(WIRE_RECOVERY_SCL_MASK);
+        if (false == Wire_RecoveryWaitHigh(WIRE_RECOVERY_SCL_MASK))
+        {
+            return false;
+        }
+        delay(1U);
+        if (0U != (IP_PTA->PDIR & WIRE_RECOVERY_SDA_MASK))
+        {
+            break;
+        }
+    }
+
+    if (0U == (IP_PTA->PDIR & WIRE_RECOVERY_SDA_MASK))
+    {
+        return false;
+    }
+
+    /* Generate STOP only after releasing a stuck SDA. */
+    Wire_RecoveryLow(WIRE_RECOVERY_SCL_MASK);
+    delay(1U);
+    Wire_RecoveryLow(WIRE_RECOVERY_SDA_MASK);
+    delay(1U);
+    Wire_RecoveryRelease(WIRE_RECOVERY_SCL_MASK);
+    if (false == Wire_RecoveryWaitHigh(WIRE_RECOVERY_SCL_MASK))
+    {
+        Wire_RecoveryRelease(lines);
+        return false;
+    }
+    delay(1U);
+    Wire_RecoveryRelease(WIRE_RECOVERY_SDA_MASK);
+    delay(1U);
+    return Wire_RecoveryWaitHigh(lines);
+}
+
+uint8_t Wire_recoverMaster(void)
+{
+    LPI2C_MasterConfig_t config;
+    bool busClear;
+
+    if ((0U == s_u8WireInitialized) || (WIRE_ROLE_MASTER != s_WireRole))
+    {
+        s_WireStatus = WIRE_STATUS_ERROR;
+        return s_WireStatus;
+    }
+    if ((0U != Wire_IsAsyncActive()) || (0U != s_u8WireTxOpen))
+    {
+        s_WireStatus = WIRE_STATUS_BUSY;
+        return s_WireStatus;
+    }
+
+    /* Caller must own the bus exclusively; this may abort a stuck transfer. */
+    LPI2C_MasterDeinit(IP_LPI2C0);
+    busClear = Wire_ClearBus();
+    Wire_RecoveryRelease(WIRE_RECOVERY_SDA_MASK | WIRE_RECOVERY_SCL_MASK);
+    Wire_InitPins();
+    LPI2C_MasterGetDefaultConfig(&config);
+    config.baudRate = s_u32WireClock;
+    s_WireStatus = Wire_MapStatus(LPI2C_MasterInit(IP_LPI2C0, &config));
+    s_u8WireLastAsync = 0U;
+    Wire_ResetTxBuffer();
+    Wire_ResetRxBuffer();
+    s_u8WireTxOpen = 0U;
+
+    if (WIRE_STATUS_OK != s_WireStatus)
+    {
+        s_u8WireInitialized = 0U;
+        s_WireRole = WIRE_ROLE_NONE;
+    }
+    else if (false == busClear)
+    {
+        s_WireStatus = WIRE_STATUS_TIMEOUT;
+    }
+
+    return s_WireStatus;
+}
+
+/* ============================================================
  * Buffered master write
  * ============================================================ */
 
@@ -393,6 +539,8 @@ void Wire_beginTransmission(uint8_t address)
     else if (0U != Wire_IsMasterUnavailable())
     {
         s_WireStatus = WIRE_STATUS_BUSY;
+        Wire_ResetTxBuffer();
+        s_u8WireTxOpen = 0U;
     }
     else
     {
@@ -478,6 +626,11 @@ uint8_t Wire_endTransmission(void)
             s_WireStatus = Wire_MapStatus(status);
         }
 
+    }
+
+    /* endTransmission closes the master buffer even on BUSY/error. */
+    if (WIRE_ROLE_MASTER == s_WireRole)
+    {
         Wire_ResetTxBuffer();
         s_u8WireTxOpen = 0U;
     }

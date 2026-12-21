@@ -18,6 +18,9 @@
 #define LPI2C0_PCC_CLOCK_SOURCE 6U
 #define LPI2C_DEFAULT_SOURCE_CLOCK_HZ 40000000U
 #define LPI2C_DEFAULT_TIMEOUT 1000000U
+/* 100 us at the prescaled 40 MHz functional clock. */
+#define LPI2C_BUS_IDLE_STANDARD 500U
+#define LPI2C_BUS_IDLE_FAST 2000U
 #define LPI2C_CMD_TRANSMIT 0U
 #define LPI2C_CMD_RECEIVE 1U
 #define LPI2C_CMD_STOP 2U
@@ -224,18 +227,16 @@ static void LPI2C_MasterReceiveCommand(LPI2C_Type *base, uint16_t size)
  *
  * @return LPI2C status code.
  */
-static LPI2C_Status_t LPI2C_MasterCheckError(LPI2C_Type *base)
+static LPI2C_Status_t LPI2C_MasterDecodeError(uint32_t status)
 {
     LPI2C_Status_t result = LPI2C_STATUS_OK;
-    uint32_t status = 0U;
-    status = base->MSR;
-    if (0U != (status & LPI2C_MSR_NDF_MASK))
-    {
-        result = LPI2C_STATUS_NACK;
-    }
-    else if (0U != (status & LPI2C_MSR_ALF_MASK))
+    if (0U != (status & LPI2C_MSR_ALF_MASK))
     {
         result = LPI2C_STATUS_ARBITRATION_LOST;
+    }
+    else if (0U != (status & LPI2C_MSR_NDF_MASK))
+    {
+        result = LPI2C_STATUS_NACK;
     }
     else if (0U != (status & LPI2C_MSR_FEF_MASK))
     {
@@ -250,6 +251,10 @@ static LPI2C_Status_t LPI2C_MasterCheckError(LPI2C_Type *base)
         result = LPI2C_STATUS_OK;
     }
     return result;
+}
+static LPI2C_Status_t LPI2C_MasterCheckError(LPI2C_Type *base)
+{
+    return LPI2C_MasterDecodeError(base->MSR);
 }
 /**
  * @brief Wait until a master status flag is set.
@@ -268,36 +273,26 @@ static LPI2C_Status_t LPI2C_MasterCheckError(LPI2C_Type *base)
  */
 static LPI2C_Status_t LPI2C_MasterWaitFlag(LPI2C_Type *base, uint32_t flag, uint32_t timeout)
 {
-    LPI2C_Status_t result = LPI2C_STATUS_OK;
-    LPI2C_Status_t errorStatus = LPI2C_STATUS_OK;
-    bool done = false;
-    while (false == done)
+    uint32_t status;
+    LPI2C_Status_t result;
+    for (;;)
     {
-        if (0U != (base->MSR & flag))
+        status = base->MSR;
+        result = LPI2C_MasterDecodeError(status);
+        if (LPI2C_STATUS_OK != result)
         {
-            result = LPI2C_STATUS_OK;
-            done = true;
+            return result;
         }
-        else
+        if (0U != (status & flag))
         {
-            errorStatus = LPI2C_MasterCheckError(base);
-            if (LPI2C_STATUS_OK != errorStatus)
-            {
-                result = errorStatus;
-                done = true;
-            }
-            else if (0U == timeout)
-            {
-                result = LPI2C_STATUS_TIMEOUT;
-                done = true;
-            }
-            else
-            {
-                timeout--;
-            }
+            return LPI2C_STATUS_OK;
         }
+        if (0U == timeout)
+        {
+            return LPI2C_STATUS_TIMEOUT;
+        }
+        timeout--;
     }
-    return result;
 }
 /**
  * @brief Wait until master TX FIFO can accept a command.
@@ -335,6 +330,135 @@ static LPI2C_Status_t LPI2C_MasterWaitStop(LPI2C_Type *base, uint32_t timeout)
 {
     return LPI2C_MasterWaitFlag(base, LPI2C_MSR_SDF_MASK, timeout);
 }
+/* Wait for both the local master and the observed bus to become idle. */
+static bool LPI2C_MasterWaitBusIdle(LPI2C_Type *base, uint32_t timeout)
+{
+    while (0U != (base->MSR & (LPI2C_MSR_MBF_MASK | LPI2C_MSR_BBF_MASK)))
+    {
+        if (0U == timeout)
+        {
+            return false;
+        }
+        timeout--;
+    }
+    return true;
+}
+
+/* Reset only the master logic. No GPIO changes or bus-clear pulses.
+ * Restore the master configuration used by this driver.
+ */
+static void LPI2C_MasterResetLogic(LPI2C_Type *base)
+{
+    uint32_t mcr = base->MCR & (LPI2C_MCR_MEN_MASK |
+                                LPI2C_MCR_DBGEN_MASK |
+                                LPI2C_MCR_DOZEN_MASK);
+    uint32_t cfgr0 = base->MCFGR0;
+    uint32_t cfgr1 = base->MCFGR1;
+    uint32_t cfgr2 = base->MCFGR2;
+    uint32_t cfgr3 = base->MCFGR3;
+    uint32_t ccr0 = base->MCCR0;
+    uint32_t ccr1 = base->MCCR1;
+    uint32_t fcr = base->MFCR;
+    uint32_t dmr = base->MDMR;
+    uint32_t ier = base->MIER;
+    uint32_t der = base->MDER;
+
+    base->MIER = 0U;
+    base->MDER = 0U;
+    base->MCR = 0U;
+    base->MCR = LPI2C_MCR_RST_MASK;
+    base->MCR = 0U;
+    base->MCFGR0 = cfgr0;
+    base->MCFGR1 = cfgr1;
+    base->MCFGR2 = cfgr2;
+    base->MCFGR3 = cfgr3;
+    base->MCCR0 = ccr0;
+    base->MCCR1 = ccr1;
+    base->MFCR = fcr;
+    base->MDMR = dmr;
+    LPI2C_MasterResetFifoInternal(base);
+    LPI2C_MasterClearStatus(base);
+    base->MCR = mcr;
+    base->MDER = der;
+    base->MIER = ier;
+}
+
+/* Preflight for blocking transfers: never enqueue START on a known busy bus. */
+static LPI2C_Status_t LPI2C_MasterPrepareBlocking(LPI2C_Type *base, uint32_t timeout)
+{
+    if (false == LPI2C_MasterWaitBusIdle(base, timeout))
+    {
+        return LPI2C_STATUS_BUSY;
+    }
+    LPI2C_MasterPrepareTransfer(base);
+    return LPI2C_MasterWaitTxReady(base, timeout);
+}
+
+static LPI2C_Status_t LPI2C_MasterFinishBlocking(LPI2C_Type *base, LPI2C_Status_t result, bool started, uint32_t timeout)
+{
+    uint32_t status;
+    bool lostArbitration;
+
+    if (false == started)
+    {
+        return result;
+    }
+
+    if (LPI2C_STATUS_OK == result)
+    {
+        result = LPI2C_MasterWaitTxReady(base, timeout);
+        if (LPI2C_STATUS_OK == result)
+        {
+            LPI2C_MasterSendStop(base);
+            result = LPI2C_MasterWaitStop(base, timeout);
+        }
+        if (LPI2C_STATUS_OK == result)
+        {
+            result = LPI2C_MasterCheckError(base);
+        }
+        if ((LPI2C_STATUS_OK == result) &&
+            (false == LPI2C_MasterWaitBusIdle(base, timeout)))
+        {
+            result = LPI2C_STATUS_TIMEOUT;
+        }
+    }
+
+    if (LPI2C_STATUS_OK != result)
+    {
+        status = base->MSR;
+        lostArbitration = ((LPI2C_STATUS_ARBITRATION_LOST == result) ||
+                           (0U != (status & LPI2C_MSR_ALF_MASK)));
+
+        /* Discard queued commands immediately on failure. */
+        LPI2C_MasterResetFifoInternal(base);
+        if ((false == lostArbitration) &&
+            (0U != (status & LPI2C_MSR_MBF_MASK)))
+        {
+            LPI2C_MasterClearStatus(base);
+            status = base->MSR;
+            if ((0U == (status & LPI2C_MSR_ALF_MASK)) &&
+                (0U != (status & LPI2C_MSR_MBF_MASK)) &&
+                (0U != (status & LPI2C_MSR_TDF_MASK)))
+            {
+                LPI2C_MasterSendStop(base);
+            }
+        }
+
+        /* Never issue STOP after arbitration loss. If the bus remains
+         * busy, reset local master state only; this cannot free a line
+         * physically held low by an external device.
+         */
+        if ((false == lostArbitration) &&
+            (false == LPI2C_MasterWaitBusIdle(base, timeout)) &&
+            (0U != (base->MSR & LPI2C_MSR_MBF_MASK)))
+        {
+            LPI2C_MasterResetLogic(base);
+        }
+    }
+
+    LPI2C_MasterClearStatus(base);
+    return result;
+}
 /**
  * @brief Configure LPI2C master timing.
  *
@@ -351,87 +475,6 @@ static LPI2C_Status_t LPI2C_MasterWaitStop(LPI2C_Type *base, uint32_t timeout)
  *
  * @return LPI2C status code.
  */
-/**
- * @brief Finish a blocking transfer and recover after a bus error.
- *
- * @details
- * An address NACK may already cause hardware to generate STOP. Never queue
- * another STOP blindly after an error: it can remain in the command FIFO
- * and interfere with the next transaction. Keep the original error status.
- * This recovery only resets the master when the bus cannot become idle.
- * It cannot repair physically held-low SDA/SCL lines.
- */
-static LPI2C_Status_t LPI2C_MasterFinishBlocking(LPI2C_Type *base, LPI2C_Status_t result, bool started, uint32_t timeout)
-{
-    uint32_t remaining = timeout;
-    uint32_t mcr = 0U;
-    bool idle = false;
-    if ((true == started) && (LPI2C_STATUS_OK == result))
-    {
-        result = LPI2C_MasterWaitTxReady(base, timeout);
-        if (LPI2C_STATUS_OK == result)
-        {
-            LPI2C_MasterSendStop(base);
-            result = LPI2C_MasterWaitStop(base, timeout);
-            if (LPI2C_STATUS_OK == result)
-            {
-                result = LPI2C_MasterCheckError(base);
-            }
-        }
-    }
-    if (true == started)
-    {
-        /* Wait for the hardware's automatic STOP on NACK, if any. */
-        while (0U < remaining)
-        {
-            if ((0U != (base->MSR & LPI2C_MSR_SDF_MASK)) ||
-                (0U == (base->MSR & LPI2C_MSR_MBF_MASK)))
-            {
-                idle = true;
-                break;
-            }
-            remaining--;
-        }
-        if (false == idle)
-        {
-            /* Clear queued commands and NACK before requesting STOP. */
-            base->MCR |= LPI2C_MCR_RTF_MASK | LPI2C_MCR_RRF_MASK;
-            base->MSR = LPI2C_MSR_NDF_MASK |
-                        LPI2C_MSR_FEF_MASK |
-                        LPI2C_MSR_ALF_MASK;
-            LPI2C_MasterSendStop(base);
-            remaining = timeout;
-            while (0U < remaining)
-            {
-                if ((0U != (base->MSR & LPI2C_MSR_SDF_MASK)) ||
-                    (0U == (base->MSR & LPI2C_MSR_MBF_MASK)))
-                {
-                    idle = true;
-                    break;
-                }
-                remaining--;
-            }
-        }
-        if (false == idle)
-        {
-            /* Recover the peripheral state without changing its timing. */
-            mcr = base->MCR;
-            base->MCR = mcr & ~LPI2C_MCR_MEN_MASK;
-            base->MCR = mcr | LPI2C_MCR_RTF_MASK | LPI2C_MCR_RRF_MASK;
-            base->MCR = mcr;
-            if (LPI2C_STATUS_OK == result)
-            {
-                result = LPI2C_STATUS_TIMEOUT;
-            }
-        }
-    }
-    if (true == started)
-    {
-        LPI2C_MasterResetFifoInternal(base);
-        LPI2C_MasterClearStatus(base);
-    }
-    return result;
-}
 static LPI2C_Status_t LPI2C_MasterSetTiming(LPI2C_Type *base, uint32_t baudRate)
 {
     LPI2C_Status_t result = LPI2C_STATUS_OK;
@@ -440,7 +483,8 @@ static LPI2C_Status_t LPI2C_MasterSetTiming(LPI2C_Type *base, uint32_t baudRate)
         base->MCFGR1 = LPI2C_MCFGR1_PINCFG(0U) |
                        LPI2C_MCFGR1_PRESCALE(3U);
         base->MCFGR2 = LPI2C_MCFGR2_FILTSCL(1U) |
-                       LPI2C_MCFGR2_FILTSDA(1U);
+                       LPI2C_MCFGR2_FILTSDA(1U) |
+                       LPI2C_MCFGR2_BUSIDLE(LPI2C_BUS_IDLE_STANDARD);
         base->MCCR0 = LPI2C_MCCR0_CLKLO(28U) |
                       LPI2C_MCCR0_CLKHI(20U) |
                       LPI2C_MCCR0_SETHOLD(20U) |
@@ -452,7 +496,8 @@ static LPI2C_Status_t LPI2C_MasterSetTiming(LPI2C_Type *base, uint32_t baudRate)
         base->MCFGR1 = LPI2C_MCFGR1_PINCFG(0U) |
                        LPI2C_MCFGR1_PRESCALE(1U);
         base->MCFGR2 = LPI2C_MCFGR2_FILTSCL(1U) |
-                       LPI2C_MCFGR2_FILTSDA(1U);
+                       LPI2C_MCFGR2_FILTSDA(1U) |
+                       LPI2C_MCFGR2_BUSIDLE(LPI2C_BUS_IDLE_FAST);
         base->MCCR0 = LPI2C_MCCR0_CLKLO(31U) |
                       LPI2C_MCCR0_CLKHI(21U) |
                       LPI2C_MCCR0_SETHOLD(15U) |
@@ -596,12 +641,16 @@ LPI2C_Status_t LPI2C_MasterInit(LPI2C_Type *base, const LPI2C_MasterConfig_t *co
 {
     LPI2C_Status_t result = LPI2C_STATUS_OK;
     uint32_t mcr = 0U;
-    if ((false == LPI2C_IsValidBase(base)) || (NULL == config))
+    if ((false == LPI2C_IsValidBase(base)) || (NULL == config) ||
+        (LPI2C_DEFAULT_SOURCE_CLOCK_HZ != config->srcClockHz) ||
+        ((LPI2C_SPEED_STANDARD != config->baudRate) &&
+         (LPI2C_SPEED_FAST != config->baudRate)))
     {
         result = LPI2C_STATUS_INVALID_ARGUMENT;
     }
     else
     {
+        s_pLpi2c0MasterHandle = NULL;
         LPI2C_EnableClock(base);
         base->MCR = LPI2C_MCR_RST_MASK;
         base->MCR = 0U;
@@ -680,8 +729,7 @@ LPI2C_Status_t LPI2C_MasterWriteBlocking(LPI2C_Type *base, uint8_t slaveAddress,
     }
     if (LPI2C_STATUS_OK == result)
     {
-        LPI2C_MasterPrepareTransfer(base);
-        result = LPI2C_MasterWaitTxReady(base, timeout);
+        result = LPI2C_MasterPrepareBlocking(base, timeout);
     }
     if (LPI2C_STATUS_OK == result)
     {
@@ -733,8 +781,7 @@ LPI2C_Status_t LPI2C_MasterReadBlocking(LPI2C_Type *base, uint8_t slaveAddress, 
     }
     if (LPI2C_STATUS_OK == result)
     {
-        LPI2C_MasterPrepareTransfer(base);
-        result = LPI2C_MasterWaitTxReady(base, timeout);
+        result = LPI2C_MasterPrepareBlocking(base, timeout);
     }
     if (LPI2C_STATUS_OK == result)
     {
@@ -807,8 +854,7 @@ LPI2C_Status_t LPI2C_MasterWriteReadBlocking(LPI2C_Type *base, uint8_t slaveAddr
     }
     if (LPI2C_STATUS_OK == result)
     {
-        LPI2C_MasterPrepareTransfer(base);
-        result = LPI2C_MasterWaitTxReady(base, timeout);
+        result = LPI2C_MasterPrepareBlocking(base, timeout);
     }
     if (LPI2C_STATUS_OK == result)
     {
@@ -925,6 +971,7 @@ static void LPI2C_MasterIT_Complete(LPI2C_Type *base, LPI2C_MasterHandle_t *hand
     LPI2C_MasterClearStatus(base);
     handle->status = LPI2C_STATUS_OK;
     handle->state = LPI2C_MASTER_STATE_DONE;
+    s_pLpi2c0MasterHandle = NULL;
 }
 /**
  * @brief Abort interrupt transfer because of an error.
@@ -936,10 +983,17 @@ static void LPI2C_MasterIT_Complete(LPI2C_Type *base, LPI2C_MasterHandle_t *hand
 static void LPI2C_MasterIT_Error(LPI2C_Type *base, LPI2C_MasterHandle_t *handle, LPI2C_Status_t status)
 {
     base->MIER = 0U;
-    LPI2C_MasterSendStop(base);
+    LPI2C_MasterResetFifoInternal(base);
     LPI2C_MasterClearStatus(base);
+    if ((LPI2C_STATUS_ARBITRATION_LOST != status) &&
+        (0U != (base->MSR & LPI2C_MSR_MBF_MASK)) &&
+        (0U != (base->MSR & LPI2C_MSR_TDF_MASK)))
+    {
+        LPI2C_MasterSendStop(base);
+    }
     handle->status = status;
     handle->state = LPI2C_MASTER_STATE_ERROR;
+    s_pLpi2c0MasterHandle = NULL;
 }
 /**
  * @brief Start an interrupt-based master transfer.
@@ -961,7 +1015,8 @@ LPI2C_Status_t LPI2C_MasterTransferIT(LPI2C_Type *base, LPI2C_MasterHandle_t *ha
     {
         result = LPI2C_STATUS_INVALID_ARGUMENT;
     }
-    else if (true == LPI2C_MasterIsBusy(base))
+    else if ((true == LPI2C_MasterIsBusy(base)) ||
+             (0U != (base->MSR & LPI2C_MSR_BBF_MASK)))
     {
         result = LPI2C_STATUS_BUSY;
     }
@@ -1032,11 +1087,10 @@ void LPI2C_MasterIRQHandler(LPI2C_Type *base)
                     }
                     if (handle->rxCount >= handle->transfer.rxSize)
                     {
-                        handle->state = LPI2C_MASTER_STATE_STOP;
-                        LPI2C_MasterSendStop(base);
+                        base->MIER |= LPI2C_MIER_TDIE_MASK;
                     }
                 }
-                if (0U != (status & LPI2C_MSR_TDF_MASK))
+                if (0U != (base->MSR & LPI2C_MSR_TDF_MASK))
                 {
                     switch (handle->state)
                     {
@@ -1073,6 +1127,7 @@ void LPI2C_MasterIRQHandler(LPI2C_Type *base)
                             {
                                 handle->state = LPI2C_MASTER_STATE_STOP;
                                 LPI2C_MasterSendStop(base);
+                                base->MIER &= ~LPI2C_MIER_TDIE_MASK;
                             }
                             else
                             {
@@ -1091,6 +1146,13 @@ void LPI2C_MasterIRQHandler(LPI2C_Type *base)
                         {
                             LPI2C_MasterReceiveCommand(base, handle->transfer.rxSize);
                             handle->rxCommandSent = true;
+                            base->MIER &= ~LPI2C_MIER_TDIE_MASK;
+                        }
+                        else if (handle->rxCount >= handle->transfer.rxSize)
+                        {
+                            LPI2C_MasterSendStop(base);
+                            handle->state = LPI2C_MASTER_STATE_STOP;
+                            base->MIER &= ~LPI2C_MIER_TDIE_MASK;
                         }
                         break;
                     }
@@ -1207,7 +1269,9 @@ bool LPI2C_MasterIsBusy(LPI2C_Type *base)
     bool isBusy = false;
     if (true == LPI2C_IsValidBase(base))
     {
-        if (0U != (base->MSR & LPI2C_MSR_MBF_MASK))
+        if ((0U != (base->MSR & LPI2C_MSR_MBF_MASK)) ||
+            ((NULL != s_pLpi2c0MasterHandle) &&
+             (LPI2C_STATUS_BUSY == s_pLpi2c0MasterHandle->status)))
         {
             isBusy = true;
         }
